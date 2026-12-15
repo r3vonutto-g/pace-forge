@@ -103,6 +103,8 @@ pub struct PointRunCtx {
     pub alt_range: Option<(f64, f64)>,
     /// 海拔噪声的点距缩放（1.0 = 真机标定点距）。
     pub alt_scale: f64,
+    /// 全程时长（秒）：海拔回放时间轴用（短于模板时长按真实速率走模板前段）。
+    pub total_sec: f64,
 }
 
 /// 逐点推进的**游标状态**（#38 收参）：原来以 4 个 `&mut` 隐式穿过调用链，
@@ -147,6 +149,7 @@ pub fn point_json_full(
         scheme,
         alt_range,
         alt_scale,
+        total_sec,
     } = *ctx;
     let PointCursor {
         prev,
@@ -401,14 +404,17 @@ pub fn point_json_full(
     let fast_amp = 1.8f64.min(half * 0.25) * alt_scale;
     let white_amp = 0.2f64.min(half * 0.04) * alt_scale;
     let altitude = if crate::track::replay::replay_enabled() {
-        // 第五代：地形形态直接**回放真机海拔曲线**（`track::replay_data::
-        // ALT_SHAPE`，2026-12-14 真机 245.6~305.9m 的宽幅无周期起伏，
-        // 归一化后映射到调用方的海拔区间）。值噪声倍频是随机丘陵，能骗过
-        // 统计检验但骗不过眼睛：与真机曲线并排一放，周期感与起伏节奏的
-        // 差异一眼可辨。传感器高频 + 逐点白噪保留（统计量按真机标定）。
-        let u = if n_pts > 1.0 { fi / (n_pts - 1.0) } else { 0.0 };
-        lo + (hi - lo) * crate::track::replay::altitude_shape(u)
-            + fast_amp * (fi * 0.95 * alt_scale + ph(3)).sin() // 传感器高频
+        // 第五代：地形 = 真机海拔**原曲线**（`track::replay_data::ALT_SHAPE`，
+        // 2026-12-14 真机 245.6~305.9m，600 点 / 2.5 秒一点，未平滑未限幅），
+        // 按时间轴回放后映射到调用方的海拔区间（`replay::altitude_shape_at`：
+        // 长于模板拉伸铺满，短于模板按真实速率走前段）。
+        //
+        // 这里**不叠周期正弦**：真机曲线本身就带全程的不规则锯齿（相邻 2.5s
+        // 采样 |Δ| 均值 0.82m、最大 8.66m），再叠一项周期 6.6 点的正弦会在
+        // 图上画出等间距的梳齿——真机没有这种纹理。只留极小逐点白噪当 GPS
+        // 抖动纹理（±0.2m 量级，肉眼不可见，防止采样点完美共线）。
+        let t_sec = (p.time_ms - start_ms) as f64 / 1000.0;
+        lo + (hi - lo) * crate::track::replay::altitude_shape_at(t_sec, total_sec)
             + ctrl(0xD4, idx as u64) * white_amp // 逐点 GPS 白噪声
     } else {
         base

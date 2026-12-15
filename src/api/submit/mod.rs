@@ -384,6 +384,11 @@ pub fn build_points(
     } else {
         1.0
     };
+    // 全程时长：海拔回放时间轴（replay::altitude_shape_at）按它决定拉伸/真实速率。
+    // 与 `point_json_full` 里 `cum.1 = (p.time_ms - start_ms)/1000` 同一原点。
+    let total_sec = track.last().map_or(0.0, |last| {
+        ((last.time_ms - start_ms) as f64 / 1000.0).max(0.0)
+    });
     // 整场不变量（#38）：同一条链上每个采样点共享，只构造一次。
     let run_ctx = PointRunCtx {
         start_ms,
@@ -393,6 +398,7 @@ pub fn build_points(
         scheme,
         alt_range,
         alt_scale,
+        total_sec,
     };
     let mut items: Vec<Value> = track
         .iter()
@@ -1270,12 +1276,17 @@ mod tests {
             alts.iter().sum::<f64>() / alts.len() as f64
         );
 
-        // 相邻两点变化要小，真实 GPS 高程是连续量
+        // 相邻点变化要有真机量级的上限：195 秒的跑步走 2026-12-14 真机海拔
+        // 曲线的起步段（16m 量程 = 模板 60.3m 的 0.27 倍），模板自然斜率最大
+        // 3.5m/s → 5 秒间隔上界 3.5×0.27×5 ≈ 4.6m，再留白噪余量。
         let max_step = alts
             .windows(2)
             .map(|w| (w[1] - w[0]).abs())
             .fold(0.0, f64::max);
-        assert!(max_step < 3.0, "相邻点海拔跳变 {max_step:.2}m，太假");
+        assert!(
+            max_step < 5.0,
+            "相邻点海拔跳变 {max_step:.2}m，超过真机曲线在 16m 量程下的自然斜率"
+        );
 
         // 整条轨迹要有起伏
         let mean = alts.iter().sum::<f64>() / alts.len() as f64;
@@ -1321,14 +1332,16 @@ mod tests {
             (mean - 230.0).abs() < 18.0,
             "均值 {mean:.1} 偏离区间中点 230 太多"
         );
-        // 区间拉高后相邻点仍然只能动几十厘米，不能因为基准变大就抖起来
+        // 区间拉高到 60m（= 真机 12-14 记录的量程）后，相邻 5 秒点允许出现
+        // 真机同款陡段：模板最陡 3.52m/s ⇒ 5 秒上界 17.6m（真机同记录 5 秒
+        // 采样 max 12.3m）。超过这个斜率就不是回放的那条曲线了。
         let max_step = alts
             .windows(2)
             .map(|w| (w[1] - w[0]).abs())
             .fold(0.0, f64::max);
         assert!(
-            max_step < 4.0,
-            "相邻点海拔跳变 {max_step:.2}m（真机 max 4.7）"
+            max_step < 3.6 * 5.0 + 0.5,
+            "相邻点海拔跳变 {max_step:.2}m 超过真机最大斜率 3.5m/s × 5s（真机同记录 12.3m）"
         );
     }
 
@@ -2021,34 +2034,46 @@ mod tests {
     }
 
     // ---- 圈与爬升 ----
-    /// 海拔噪声随点距缩放：慢跑的点距缩到 6~7m 后，若还用标定点距
-    /// （14.9m）的逐点噪声，每公里的起伏量会翻倍——App 海拔图出现明显
-    /// 周期波、累计爬升膨胀（issue #7 实测 28m vs 真机 5m）。密采样的
-    /// 噪声必须比标定稀疏的小；标定稀疏量级本身不许被改。
+    /// 海拔按**时间**回放真机曲线（第五代）：同一时间轴、不同里程的两次跑，
+    /// 海拔序列逐点相同——地形来自模板本身，不再随点距变化。
+    ///
+    /// 旧口径「噪声随点距缩放」（`altitude_noise_scales_with_point_spacing`）
+    /// 是第四代「值噪声 + 周期正弦」合成的补丁：那时海拔的每公里起伏含量
+    /// 随点距翻倍，才需要 `alt_scale` 折算。回放模式下形态由 2026-12-14 真机
+    /// 原曲线决定（600 点未平滑），16m 量程、2.4 秒间隔、模板前 720 秒：
+    /// 相邻点 |ΔbdA| 均值 ≈0.3m、最大 ≈1.7m，与真机同间隔取样同量级。
     #[test]
-    fn altitude_noise_scales_with_point_spacing() {
-        let mk = |n: usize, total_m: f64| {
+    fn altitude_replays_real_curve_by_time_not_distance() {
+        let alt_of = |n: usize, total_m: f64| -> Vec<f64> {
             let t = rich_points(n, total_m, 720);
-            let pts = build_points(&t, &[], 1_790_000_000_000, None).unwrap();
-            let alt: Vec<f64> = pts.iter().map(|q| q["bdA"].as_f64().unwrap()).collect();
-            let dalt: Vec<f64> = alt.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
-            dalt.iter().sum::<f64>() / dalt.len() as f64
+            build_points(&t, &[], 1_790_000_000_000, None)
+                .unwrap()
+                .iter()
+                .map(|q| q["bdA"].as_f64().unwrap())
+                .collect()
         };
-        // 300 点铺 4500m：15m 点距 ≈ 真机标定点距，噪声保持标定量级
-        let sparse = mk(300, 4500.0);
-        // 300 点铺 2000m：6.7m 点距（12 分/公里慢跑），噪声应明显收敛
-        let dense = mk(300, 2000.0);
+        // 300 点铺 4500m（15m 点距）与铺 2000m（6.7m 点距），时间轴相同
+        let sparse = alt_of(300, 4500.0);
+        let dense = alt_of(300, 2000.0);
+        let max_diff = sparse
+            .iter()
+            .zip(&dense)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
         assert!(
-            sparse > 0.9,
-            "标定点距的海拔噪声 |ΔbdA| 均值 {sparse:.2} 被改小了（标定 ≈1.2）"
+            max_diff < 0.5,
+            "海拔主体按时间回放、与里程/点距无关（只差逐点白噪 ±0.2m）：最大差 {max_diff:.2}m"
         );
+        let dalt: Vec<f64> = sparse.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+        let mean = dalt.iter().sum::<f64>() / dalt.len() as f64;
         assert!(
-            dense < 0.7,
-            "密采样（慢跑点距）的噪声 {dense:.2} 应比标定点距小一半以上"
+            (0.20..=0.40).contains(&mean),
+            "相邻点 |ΔbdA| 均值 {mean:.2}，偏离真机模板同间隔取样量级（≈0.3m）"
         );
+        let max_step = dalt.iter().copied().fold(0.0, f64::max);
         assert!(
-            dense < sparse * 0.6,
-            "密采样噪声 {dense:.2} 应随点距缩放（稀疏 {sparse:.2}）"
+            max_step < 3.0,
+            "相邻点最大跳变 {max_step:.2}m，真机模板前 720 秒同间隔约 1.7m"
         );
     }
 
@@ -3430,8 +3455,10 @@ mod tests {
         let (p, _t, pts, _segs, laps) = build_all();
         assert!(!laps.is_empty(), "1683m 至少要切 1 圈");
 
-        // 全程累计爬升必须与真机同量级：真机 62.99m / 1.683km ≈ 37.4 m/km，
-        // 早先的正弦模型只给 6.7 m/km，圈 elevationGain 只有真机的 1/5。
+        // 全程累计爬升必须与真机同量级。2026-12-14 真机记录（60.3m 量程、
+        // 2.49km）正增量 ≈104m/km；默认区间 142~158（16m）把模板压到 0.27 倍，
+        // 再取前 555 秒段（起步陡升 + 平缓起伏）实测 20.4m/km。旧的 37.4 m/km
+        // 来自 2025-10 的 555 秒样本（第四代值噪声合成），不再作参照。
         let asc: f64 = pts
             .windows(2)
             .map(|w| (w[1]["bdA"].as_f64().unwrap() - w[0]["bdA"].as_f64().unwrap()).max(0.0))
@@ -3439,8 +3466,8 @@ mod tests {
         let last_dis = pts.last().unwrap()["totalDis"].as_f64().unwrap();
         let per_km = asc / (last_dis / 1000.0);
         assert!(
-            (25.0..=60.0).contains(&per_km),
-            "每公里累计爬升 {per_km:.1}m，真机 37.4m/km"
+            (15.0..=60.0).contains(&per_km),
+            "每公里累计爬升 {per_km:.1}m，偏离真机模板在 16m 量程下的量级（≈20m/km）"
         );
         for l in &laps {
             let abs = l["endAltAbs"].as_f64().unwrap();
