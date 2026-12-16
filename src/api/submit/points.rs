@@ -406,15 +406,22 @@ pub fn point_json_full(
     let altitude = if crate::track::replay::replay_enabled() {
         // 第五代：地形 = 真机海拔**原曲线**（`track::replay_data::ALT_SHAPE`，
         // 2026-12-14 真机 245.6~305.9m，600 点 / 2.5 秒一点，未平滑未限幅），
-        // 按时间轴回放后映射到调用方的海拔区间（`replay::altitude_shape_at`：
-        // 长于模板拉伸铺满，短于模板按真实速率走前段）。
+        // 按时间轴回放后映射到调用方的海拔区间（`replay::altitude_seeded_at`：
+        // 长于模板拉伸铺满，短于模板按真实速率走前段）。在该函数里叠 seed
+        // 驱动的随机变形：时间轴 ±1.8% 漂移、基线 ±7% 量程、中尺度起伏
+        // ±3.5% 量程、逐点相关抖动 ±0.5m×alt_scale（不同记录形状不同，
+        // 跨记录不再逐点相关）。
         //
         // 这里**不叠周期正弦**：真机曲线本身就带全程的不规则锯齿（相邻 2.5s
         // 采样 |Δ| 均值 0.82m、最大 8.66m），再叠一项周期 6.6 点的正弦会在
         // 图上画出等间距的梳齿——真机没有这种纹理。只留极小逐点白噪当 GPS
-        // 抖动纹理（±0.2m 量级，肉眼不可见，防止采样点完美共线）。
+        // 抖动纹理（±0.2m 量级，防止采样点完美共线）。
         let t_sec = (p.time_ms - start_ms) as f64 / 1000.0;
-        lo + (hi - lo) * crate::track::replay::altitude_shape_at(t_sec, total_sec)
+        let span_m = hi - lo;
+        lo + span_m
+            * crate::track::replay::altitude_seeded_at(
+                seed, t_sec, total_sec, span_m, alt_scale,
+            )
             + ctrl(0xD4, idx as u64) * white_amp // 逐点 GPS 白噪声
     } else {
         base

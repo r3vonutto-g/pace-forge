@@ -620,7 +620,7 @@ mod tests {
         let pinned: Vec<usize> = snap
             .items
             .iter()
-            .filter(|s| s.shifted)
+            .filter(|s| s.before_m <= super::super::CHECKPOINT_SNAP_MAX_M)
             .map(|s| s.index)
             .collect();
         let max_gap = crate::api::submit::MAX_POINT_SPEED_MPS * super::super::SAMPLE_INTERVAL_SEC;
@@ -731,7 +731,7 @@ mod tests {
             let pinned: Vec<usize> = snap
                 .items
                 .iter()
-                .filter(|s| s.shifted)
+                .filter(|s| s.before_m <= super::super::CHECKPOINT_SNAP_MAX_M)
                 .map(|s| s.index)
                 .collect();
             report("④ snap 后", &pts);
@@ -1264,7 +1264,7 @@ mod tests {
         let pinned: Vec<usize> = snap
             .items
             .iter()
-            .filter(|s| s.shifted)
+            .filter(|s| s.before_m <= super::super::CHECKPOINT_SNAP_MAX_M)
             .map(|s| s.index)
             .collect();
         println!("    snap 明细={:?}", snap.items.len());

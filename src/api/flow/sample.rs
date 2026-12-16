@@ -78,10 +78,16 @@ pub(super) fn sample_stage(
     if kin.walk_gain > 0.0 {
         log("[walk] 步行深谷已启用（全模式统一形态）".into());
     }
+    // 回放种子必须与 ⑥ simulate 完全同口径：`p.seed` 非 0 时优先用它，
+    // 否则用 `start_ms`。历史 bug：采样侧固定用 `start_ms`、仿真侧用
+    // `p.seed`，一旦显式传了 seed，两侧的回放曲线（含短期加速/怠速）
+    // 完全不同源——位置按 A 曲线铺、速度字段按 B 曲线写，报文的
+    // 「位移 ÷ 时间」与 `speed` 字段逐点对不上。
+    let replay_seed = if p.seed != 0 { p.seed } else { start_ms as u64 };
     let mut track_points = crate::track::sample_by_time(
         &xy,
         &times,
-        start_ms as u64,
+        replay_seed,
         &kin,
         v_floor,
         v_ceil,
@@ -166,10 +172,17 @@ pub(super) fn sample_stage(
     // 上一步的 `nudge_to` 是按 1/(k+1) 衰减平移的，挪完没复查间距：原本贴着
     // 上限的（6.3 m/s × 5s = 31.5m）再被拉开就成了 38.7m / 7.74 m/s，超了
     // 服务端的单点速度上限，App 上是一条斜穿场地的直线。这里只动非打卡点。
+    // 保护名单必须包含**所有命中点位**的采样点，不只是 `shifted` 的那些：
+    // 已经被 `sample_by_time`/`align_samples_to_checkpoints` 精确放到点位上的点
+    // 吸附前后残距为 0 ⇒ `shifted=false`，但它同样是打卡点的唯一命中点。
+    // 早先只收 `shifted` ⇒ 这些精确命中点不在保护名单里 ⇒ 被 `nudge_to_corners`
+    // 挪去补拐角 / 被 GPS 抖动挪走，命中点偏移 5m 以上 ⇒ 服务端「首次经过」
+    // 落到后面几圈，顺序乱、甚至判漏打卡。判据统一用「吸附前的残距在容忍内」
+    // （`skipped` 对应残距 > CHECKPOINT_SNAP_MAX_M）。
     let pinned: Vec<usize> = snap
         .items
         .iter()
-        .filter(|s| s.shifted)
+        .filter(|s| s.before_m <= crate::track::CHECKPOINT_SNAP_MAX_M)
         .map(|s| s.index)
         .collect();
     let max_gap = crate::api::submit::MAX_POINT_SPEED_MPS * crate::track::SAMPLE_INTERVAL_SEC;
@@ -309,8 +322,8 @@ pub(super) fn sample_stage(
     // 必须放在**全部几何修正之后、real_len 重算之前**：抖动改变坐标，
     // totalDis 要与最终几何同源；打卡点（pinned）不抖，命中判定不受影响。
     if crate::track::replay::replay_enabled() {
-        // 与 `sample_by_time` 同一个 seed（start_ms）：回放剖面与抖动同源可复现。
-        let jittered = crate::track::replay::gps_jitter(&mut track_points, start_ms as u64, &pinned);
+        // 与 `sample_by_time` 同一个 seed（`replay_seed`）：回放剖面与抖动同源可复现。
+        let jittered = crate::track::replay::gps_jitter(&mut track_points, replay_seed, &pinned);
         if jittered > 0 && !blockers_used.is_empty() {
             // 抖动可能把个别点擦回禁区边缘，按 1.2m 余量推出去（点数不变）。
             let mut flat: Vec<(f64, f64)> =

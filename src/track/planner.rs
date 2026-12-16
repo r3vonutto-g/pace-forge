@@ -339,7 +339,17 @@ pub fn plan(req: &PlanRequest, rng: &mut impl RngExt) -> Result<PlanResult, Erro
     // 建筑/禁区避让。OSM 在国内校园基本没有建筑轮廓，Web 上可以人工圈，
     // 存成 blockers.json；这里对所有走 planner 的路径（Web 预览、CLI、兜底）
     // 统一生效，跟 flow::build 里那条路保持一致。
-    let blockers = crate::track::roadnet::load_local_blockers();
+    // 本地手绘禁区存的是 GCJ-02（高德底图上圈出来的），而这里的 `flat`
+    // 已是 BD-09（`fence.rs` 转过）——不转坐标就会去绕几百米外的「幽灵楼」，
+    // 路线上看不出任何避让、却莫名多出绕行。
+    let blockers: Vec<Vec<(f64, f64)>> = crate::track::roadnet::load_local_blockers()
+        .into_iter()
+        .map(|poly| {
+            poly.into_iter()
+                .map(|(la, ln)| crate::api::coord::gcj02_to_bd09(la, ln))
+                .collect()
+        })
+        .collect();
     let (mut flat, times) = if blockers.is_empty() || flat.len() < 3 {
         (flat, times)
     } else {

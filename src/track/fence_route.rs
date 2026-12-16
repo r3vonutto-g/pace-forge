@@ -366,10 +366,18 @@ pub fn avoid_blockers(
     if points.len() < 2 || blockers.is_empty() {
         return points.to_vec();
     }
-    // 只留下真正有面积的（Overpass 里很多 way 退化成一个点或一条线）
+    // 只留下真正有面积的局部障碍：
+    // - 退化成一个点或一条线的 way 丢掉；
+    // - 比轨迹自身尺度大得多的多边形丢掉——典型是跨区河道被错闭合成几十公里
+    //   的巨大多边形：`detour_around` 会把它的顶点按投影全串进绕行路线，地图上
+    //   就是一个横跨全区的大环（与路网/围栏/打卡点都无关）；`push_out` 也会把
+    //   点甩到远处边界；
+    //    （整条路线都在巨面里的情形同样由尺寸护栏拦住：巨面跨度远大于轨迹尺度。）
+    let route_span_m = point_span_m(points);
     let polys: Vec<&Vec<(f64, f64)>> = blockers
         .iter()
         .filter(|p| p.len() >= 3 && point_span_m(p) > 4.0)
+        .filter(|p| plausible_blocker(p, route_span_m))
         .collect();
     if polys.is_empty() {
         return points.to_vec();
@@ -453,9 +461,11 @@ pub fn nudge_outside(
     if points.is_empty() || blockers.is_empty() {
         return 0;
     }
+    let route_span_m = point_span_m(points);
     let polys: Vec<&Vec<(f64, f64)>> = blockers
         .iter()
         .filter(|p| p.len() >= 3 && point_span_m(p) > 4.0)
+        .filter(|p| plausible_blocker(p, route_span_m))
         .collect();
     if polys.is_empty() {
         return 0;
@@ -536,6 +546,16 @@ fn point_span_m(pts: &[(f64, f64)]) -> f64 {
     let dlng = pts.iter().map(|p| p.1).fold(f64::MIN, f64::max)
         - pts.iter().map(|p| p.1).fold(f64::MAX, f64::min);
     ((dlat * mlat).powi(2) + (dlng * mlng).powi(2)).sqrt()
+}
+
+/// 障碍多边形是否在「局部障碍」的合理尺寸内。
+///
+/// 跨区河道被错闭合成巨大多边形时，`detour_around` 会把它的全部顶点按投影
+/// 串进绕行路线（几十公里的大环），`push_out` 也会把点甩到远处边界。超过
+/// 轨迹自身尺度的 4 倍 + 300m 的多边形不再当作局部障碍（正常楼/湖/施工区
+/// 都在这个范围内）。数据入口处另有一道 `roadnet::sanitize_polygons`。
+fn plausible_blocker(poly: &[(f64, f64)], route_span_m: f64) -> bool {
+    point_span_m(poly) <= route_span_m * 4.0 + 300.0
 }
 
 /// 折线总长（米）。
@@ -1254,14 +1274,30 @@ pub fn pin_checkpoints(path: &[(f64, f64)], must: &[(f64, f64)]) -> Vec<(f64, f6
     out
 }
 
+/// 首个「自然命中」半径（米）。
+///
+/// 路线本来就是逐段穿过 `must` 串出来的，摆动（±6m）加重采样网格（半个
+/// 步长 ≈2.5m）之后，真正的第一次经过仍落在点位 ~10m 内。按序回钉要找的
+/// 是这次经过，而不是整条路线里离点位最近的那个顶点。
+///
+/// 踩过的坑：闭环路线（起点 → 各点 → 回起点）的收尾段偶尔会从靠前点位
+/// 旁边擦过，加上摆动后比真正的第一次经过更近一两米（由 seed 决定）。
+/// 旧实现按「全局最近」挑顶点，把 #2 钉到了收尾段（下标 396/404），
+/// 之后 #3~#5 只能在剩余 7 个顶点里找，被 `nudge_to` 拽出 36~86m 的
+/// 直线——地图上就是偶现的几条横跨校园的尖刺。
+pub const PIN_FIRST_PASS_M: f64 = 12.0;
+
 /// 有序回钉：按 `must` 的数组次序，依次只在上一个钉子的**之后**找最近段。
 ///
 /// 无序遍历是所有点位各自找全程最近的那一段，于是「去 #2 的路上擦过 #4」
 /// 会被优先钉在擦过的地方，#4 的首过索引就跑到 #2 前面——服务端按数组
 /// 顺序判「按顺序通过所有点位」，直接失败（实测 5 个点位首过 1→4→3→2）。
 ///
-/// 返回 (路径, 每个点位钉上去时距路径的距离)。距离过大说明这条路线在该
-/// 次序下压根走不到那个点，调用方应当报警，而不是偷偷拉一条长直线。
+/// 找的是 `from` 之后**第一次进入** [`PIN_FIRST_PASS_M`] 的顶点；没有自然
+/// 命中才退回全程最近顶点并把距离报给调用方（距离过大说明这条路线在该
+/// 次序下压根走不到那个点，调用方应当报警，而不是偷偷拉一条长直线）。
+///
+/// 返回 (路径, 每个点位钉上去时距路径的距离)。
 #[must_use]
 pub fn pin_checkpoints_in_order(
     path: &[(f64, f64)],
@@ -1285,15 +1321,38 @@ pub fn pin_checkpoints_in_order(
         // 路径照样精确经过点位，但没有重复顶点，位移摊在 5 个点上就是
         // 一段平缓的弯。
         let start = from.min(out.len().saturating_sub(1));
-        let mut bi = start;
-        let mut bd = f64::MAX;
+        // 先找「第一次自然经过」：从 `start` 起第一段连续落在自然命中半径内的
+        // 顶点里**最接近点位**的那个。收尾段可能更贴近靠前的点位，不能拿全局
+        // 最近来定次序；也不能只取刚跨进半径的第一个顶点——那比点位早 10m
+        // （实测 #0 就在路上却被记成 10m 并把前一个顶点拖过去，还多出 10m 位移）。
+        let mut first_pass: Option<(usize, f64)> = None;
+        let mut in_run = false;
         for (i, p) in out.iter().enumerate().skip(start) {
             let d = crate::track::geo::distance(*p, m);
-            if d < bd {
-                bd = d;
-                bi = i;
+            if d <= PIN_FIRST_PASS_M {
+                in_run = true;
+                if first_pass.is_none_or(|(_, bd)| d < bd) {
+                    first_pass = Some((i, d));
+                }
+            } else if in_run {
+                break;
             }
         }
+        let (bi, bd) = match first_pass {
+            Some(hit) => hit,
+            None => {
+                let mut bi = start;
+                let mut bd = f64::MAX;
+                for (i, p) in out.iter().enumerate().skip(start) {
+                    let d = crate::track::geo::distance(*p, m);
+                    if d < bd {
+                        bd = d;
+                        bi = i;
+                    }
+                }
+                (bi, bd)
+            }
+        };
         if bd > 1e-3 {
             crate::track::geo::nudge_to(&mut out, bi, m, 2);
         }
@@ -2041,4 +2100,114 @@ mod tests {
     fn boustrophedon(poly: &[(f64, f64)], spacing_m: f64) -> (Vec<(f64, f64)>, usize) {
         boustrophedon_avoiding(poly, spacing_m, &[])
     }
+
+    /// 闭环路线的收尾段可能比「第一次经过」更贴近靠前的点位（加摆动后由
+    /// seed 决定）。按序回钉必须取**第一次经过**那条顶点，不能按全程最近
+    /// 跳到收尾段——否则后面几个点位全被挤到路线末端，拉出几十米的直线。
+    ///
+    /// 夹具：`campus_fixture.json` + seed 1_700_000_000_000，目标 2490m。
+    /// 旧实现把 #2 钉在 396/404（回起点的收尾段擦过 #2，#3~#5 只能钉到
+    /// 37/86/76m 外）。
+    #[test]
+    fn sequential_pin_takes_first_pass_not_closing_leg() {
+        let fx: serde_json::Value =
+            serde_json::from_str(include_str!("campus_fixture.json")).expect("夹具 JSON");
+        let nums = |k: &str| -> Vec<(f64, f64)> {
+            fx[k]
+                .as_array()
+                .unwrap_or_else(|| panic!("夹具缺 {k}"))
+                .iter()
+                .map(|v| {
+                    (
+                        v["lat"].as_f64().expect("lat"),
+                        v["lng"].as_f64().expect("lng"),
+                    )
+                })
+                .collect()
+        };
+        let fence = nums("fence");
+        let cps = nums("checkpoints");
+        let seed = 1_700_000_000_000u64;
+        let route = route_through_in_order(&fence, 2490.0, &cps, seed).expect("串点");
+        let wandered = add_wander(&route.points, 6.0, 120.0, seed);
+        let (pinned, dists) = resample_with_checkpoints_in_order(&wandered, 5.0, &cps, 15.0);
+        assert!(
+            dists.iter().all(|d| *d <= PIN_FIRST_PASS_M),
+            "每个点位都该在第一次经过处回钉（≤{PIN_FIRST_PASS_M}m），实际 {dists:?}"
+        );
+        let max_gap = pinned
+            .windows(2)
+            .map(|w| distance(w[0], w[1]))
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_gap < 15.0,
+            "回钉把折线拉出 {max_gap:.1}m 的直线（5m 重采样网格不该有这种间距）"
+        );
+        // 首次经过顺序必须等于数组序，且每个点位都精确命中。
+        let mut from = 0usize;
+        for (i, &m) in cps.iter().enumerate() {
+            let hit = pinned
+                .iter()
+                .enumerate()
+                .skip(from)
+                .find(|(_, p)| distance(**p, m) <= 0.05);
+            let (bi, _) = hit.unwrap_or_else(|| panic!("P{} 没有按序命中", i + 1));
+            from = bi + 1;
+        }
+    }
+    /// 「莫比乌斯环」护栏：横跨几十公里的错闭合河道不得把路线甩出去。
+    ///
+    /// 旧行为（未清洗/未护栏）：一段 20m 的直线横穿这个巨面，`detour_around`
+    /// 会把巨面一侧的全部顶点按投影串进路线，返回一条几十公里的绕行；若路线
+    /// 落在巨面内部，`push_out` 会把每个点甩到远处的边界。现在两种都必须保持
+    /// 原样，不能出现远超轨迹尺度的绕行。
+    #[test]
+    fn giant_misclosed_river_does_not_throw_route_far_away() {
+        let lat0 = 29.5600f64;
+        let lng0 = 106.4700f64;
+        let mlat = m_per_deg_lat(lat0);
+        let mlng = m_per_deg_lng(lat0);
+        // 轨迹：校园尺度 200m 的直线，向北
+        let route: Vec<(f64, f64)> = (0..=40)
+            .map(|i| {
+                let t = f64::from(i) * 5.0;
+                (lat0 + t / mlat, lng0 + t / mlng)
+            })
+            .collect();
+        // 一条东西向 60km 长、20m 宽的「河」（横在轨迹北端 50~70m 处）：
+        // 只有 5/41 个点在面内（不是「整体盖住」），只能靠尺寸护栏拦下
+        let far = 0.35f64;
+        let (a, b) = (lat0 + 50.0 / mlat, lat0 + 70.0 / mlat);
+        let river = vec![
+            (a, lng0 - far),
+            (a, lng0 + far),
+            (b, lng0 + far),
+            (b, lng0 - far),
+            (a, lng0 - far),
+        ];
+        let out = avoid_blockers(&route, std::slice::from_ref(&river), 3.0);
+        let far_out = out
+            .iter()
+            .map(|&q| distance(q, (lat0, lng0)))
+            .fold(0.0f64, f64::max);
+        assert!(
+            far_out < 1000.0,
+            "巨面把路线甩到 {far_out:.0}m 外，绕成了大环（{} 点）",
+            out.len()
+        );
+
+        // 路线整体落在巨面内部：也不能被推去边界
+        let huge = vec![
+            (lat0 - far, lng0 - far),
+            (lat0 - far, lng0 + far),
+            (lat0 + far, lng0 + far),
+            (lat0 + far, lng0 - far),
+            (lat0 - far, lng0 - far),
+        ];
+        let mut pts = route.clone();
+        let moved = nudge_outside(&mut pts, std::slice::from_ref(&huge), 2.0);
+        assert_eq!(moved, 0, "整条路线都在巨面内时应整体忽略该障碍");
+        assert_eq!(pts, route);
+    }
+
 }

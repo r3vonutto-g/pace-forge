@@ -45,6 +45,16 @@ use super::geo::{distance, path_length};
 use super::kinematics::{KinParams, pace_profile};
 use crate::error::{Error, ErrorKind};
 
+/// 单步步幅的物理下限/上限（米）。
+///
+/// 下限取 0.25 而不是 0.30：踱步/停步窗口速度可低到 0.40 m/s，而步频
+/// 下限 95 步/分——两者同时成立时步幅只能是 `0.40×60/95≈0.253m`。
+/// 真机 0.44 m/s 配 102.7 步/分也是 0.257m；把下限设成 0.30 会在这个
+/// 区间里把 `v = 步频/60 × 步幅` 硬掰断（0.30×105/60=0.525≠0.44）。
+/// 上限 1.70 与步频上限 225、速度上限 6.3 m/s 匹配（6.3×60/225≈1.68）。
+const STRIDE_MIN_M: f64 = 0.25;
+const STRIDE_MAX_M: f64 = 1.70;
+
 /// 合成参数。
 #[derive(Debug, Clone)]
 pub struct SimParams {
@@ -179,8 +189,8 @@ pub fn simulate(points: &[(f64, f64, i64)], p: &SimParams) -> Result<SimResult, 
             // 「步频柱 103~160 一带摆动」的有机形态，而不退化成白噪声。
             0.12,
             6.0,
-            // 下限 95：真机最低 102.7，抖动不得击穿它太多；上限 225。
-            95.0,
+            // 下限 100：真机最低 102.7，OU 噪声只在边界轻触；上限 225。
+            100.0,
             225.0,
         )
     } else {
@@ -209,6 +219,27 @@ pub fn simulate(points: &[(f64, f64, i64)], p: &SimParams) -> Result<SimResult, 
         )
     };
 
+    // ②.5 步频—步幅联动：先把步幅拉回物理界，再反推步频（保持速度不变）。
+    //
+    // 低速踱步点（v≈0.4~0.9）上模板步频 121+ 反解出的步幅不足 0.25m，
+    // 直接对步幅做 clamp 会把 `v = 步频/60 × 步幅` 掰断：校验的「步态
+    // 不自洽」是均值口径，逐点误差会被平均掩盖，但 App 上步幅/步频
+    // 对不上。这里改成**降步频**（v 不变），真机停步段最低步频 102.7
+    // 正对应 0.25~0.26m 的碎步。高速端（步频噪声掉到 95 而速度 5~6 m/s）
+    // 则升步频。两端都在 [95, 225] 内：v×60/0.25 ≥ 96、v×60/1.70 ≤ 222.4。
+    for i in 0..cadences.len() {
+        let v = speeds[i];
+        if cadences[i] <= 0.0 || v <= 0.0 {
+            continue;
+        }
+        let st = v * 60.0 / cadences[i];
+        if st < STRIDE_MIN_M {
+            cadences[i] = v * 60.0 / STRIDE_MIN_M;
+        } else if st > STRIDE_MAX_M {
+            cadences[i] = v * 60.0 / STRIDE_MAX_M;
+        }
+    }
+
     // ③ 步幅：由等式反解，保证 v = cadence/60 * stride 成立
     let mut strides = Vec::with_capacity(speeds.len());
     for i in 0..speeds.len() {
@@ -217,10 +248,8 @@ pub fn simulate(points: &[(f64, f64, i64)], p: &SimParams) -> Result<SimResult, 
         } else {
             1.0
         };
-        // 下限 0.30：慢速走跑的实测步幅能到 0.47m（issue #7 真机），夹 0.5
-        // 会把等式硬掰断（0.5 × 179 步/分 ≠ 实际速度）。标定区间内步幅
-        // ≥0.96，这个下限永远不触发，行为不变。
-        strides.push(st.clamp(0.30, 1.7));
+        // 经过 ②.5 后 st 已落在 [STRIDE_MIN_M, STRIDE_MAX_M]，clamp 只作兜底。
+        strides.push(st.clamp(STRIDE_MIN_M, STRIDE_MAX_M));
     }
 
     // ④ 逐段步数，累加得总步数
@@ -246,7 +275,7 @@ pub fn simulate(points: &[(f64, f64, i64)], p: &SimParams) -> Result<SimResult, 
             // 服务端一除就发现三组数据互相矛盾。
             for i in 0..strides.len() {
                 strides[i] = if cadences[i] > 0.0 {
-                    (speeds[i] * 60.0 / cadences[i]).clamp(0.30, 1.7)
+                    (speeds[i] * 60.0 / cadences[i]).clamp(STRIDE_MIN_M, STRIDE_MAX_M)
                 } else {
                     strides[i]
                 };
@@ -944,4 +973,76 @@ mod tests {
             assert!(w[1] - w[0] >= 1000, "慢速段间隔不足 1 秒");
         }
     }
+    /// 逐点自洽：`v = 步频/60 × 步幅` 每一点都成立（不是均值口径），
+    /// 步频/步幅都在物理界内；跨多把 seed 打印真机对照统计。
+    #[test]
+    fn replay_pointwise_gait_identity_holds_across_seeds() {
+        let total_m = 2490.0;
+        let total_sec = 1475i64;
+        let spec = super::super::StadiumSpec::new(30.5, 104.0).with_lane(1);
+        let lap = super::super::lap_length(1);
+        let xy = super::super::stadium_track(&spec, total_m / lap, 5.0);
+        for off in 0..6i64 {
+            let start_ms = 1_765_000_000_000 + off * 86_400_000;
+            let seed = start_ms as u64;
+            let times =
+                super::super::sample_times(total_sec, start_ms, super::super::SAMPLE_INTERVAL_SEC);
+            let tps = super::super::sample_by_time(
+                &xy,
+                &times,
+                seed,
+                &super::super::KinParams::default(),
+                1.0,
+                8.0,
+                &[],
+                &[],
+            );
+            let pts3: Vec<(f64, f64, i64)> =
+                tps.iter().map(|q| (q.lat, q.lon, q.time_ms)).collect();
+            let real_len =
+                super::super::geo::path_length(&pts3.iter().map(|q| (q.0, q.1)).collect::<Vec<_>>());
+            let sp = SimParams {
+                total_distance_m: real_len,
+                total_sec,
+                start_ms,
+                seed,
+                ..Default::default()
+            };
+            let r = simulate(&pts3, &sp).unwrap();
+            let errs = validate(&r, &sp);
+            assert!(errs.is_empty(), "自洽性检查失败: {errs:?}");
+            let mut max_eq = 0.0f64;
+            for i in 0..r.speeds.len() {
+                let c = r.cadences[i];
+                let st = r.strides[i];
+                assert!(
+                    (95.0 - 1e-6..=225.0 + 1e-6).contains(&c),
+                    "seed+{off} 第 {i} 点步频 {c:.2} 越界"
+                );
+                assert!(
+                    (STRIDE_MIN_M - 1e-6..=STRIDE_MAX_M + 1e-6).contains(&st),
+                    "seed+{off} 第 {i} 点步幅 {st:.3} 越界"
+                );
+                let recon = c / 60.0 * st;
+                max_eq = max_eq.max((recon - r.speeds[i]).abs());
+            }
+            assert!(
+                max_eq < 1e-6,
+                "seed+{off} 逐点等式最大偏差 {max_eq:.3e} m/s（步频×步幅 ≠ 速度）"
+            );
+            let cmean = r.cadences.iter().sum::<f64>() / r.cadences.len() as f64;
+            let cmin = r.cadences.iter().cloned().fold(f64::MAX, f64::min);
+            let cmax = r.cadences.iter().cloned().fold(0.0, f64::max);
+            let smin = r.strides.iter().cloned().fold(f64::MAX, f64::min);
+            let smax = r.strides.iter().cloned().fold(0.0, f64::max);
+            let red = r.speeds.iter().filter(|&&v| v < 1.11).count();
+            let fast = r.speeds.iter().filter(|&&v| v > 3.2).count();
+            println!(
+                "[seed+{off}] 步频 均值{cmean:.1} [{cmin:.1},{cmax:.1}] 步幅 [{smin:.3},{smax:.3}] 红刺{red}/{} 快速段{fast} 总步数{}",
+                r.speeds.len(),
+                r.total_steps
+            );
+        }
+    }
+
 }

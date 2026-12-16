@@ -412,6 +412,20 @@ fn cache_put_in(base: &std::path::Path, bbox: (f64, f64, f64, f64), net: &RoadNe
 /// 蛇形填充是纯几何的，不知道哪里有水，轨迹就直接从湖面上穿过去。
 /// 拿到水域多边形后，扫描时在这些区域挖洞。
 ///
+/// ## 只取「面」且必须裁到查询框内
+///
+/// Overpass 的 `way(bbox)` 返回的是**整条 way**：任何有一个节点落在 bbox 里的
+/// way 都会把它的全部节点吐出来。原来把 `waterway~river|stream|canal` 也当
+/// 多边形收下，而那是**线**（河道中心线），一条河往往几十公里长——它按
+/// 「首尾相连」被闭合成一个跨整个区的巨大多边形，避让时 `push_out` 把点扔到
+/// 几十公里外的河岸、`detour_around` 又把整条河的全部顶点按投影串进绕行路线
+/// ⇒ 地图上就是一个横跨整个区的大环 + 校区侧一个小环（莫比乌斯环状），
+/// 与路网/围栏/打卡点全无关系，而且只在查询半径内恰好有长河/大湖时偶现。
+///
+/// ⇒ 两层防护：① 只收**闭合面**（首尾重合，`natural=water` / `riverbank`），
+/// 线状 `waterway=river|stream|canal` 不再查询；② 一律裁到查询 bbox（围栏
+/// 外扩 60m）内，缓存读出来的旧数据也走同一道过滤（旧缓存里还带着长河）。
+///
 /// # Errors
 ///
 /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
@@ -422,13 +436,13 @@ pub fn fetch_water(bbox: (f64, f64, f64, f64)) -> Result<Vec<Vec<(f64, f64)>>, E
     }
     let (min_lat, min_lon, max_lat, max_lon) = bbox;
     let query = format!(
-        "[out:json][timeout:30];         (way[\"natural\"=\"water\"]({min_lat},{min_lon},{max_lat},{max_lon});          way[\"waterway\"~\"river|stream|canal\"]({min_lat},{min_lon},{max_lat},{max_lon}););         out geom;"
+        "[out:json][timeout:30];         (way[\"natural\"=\"water\"]({min_lat},{min_lon},{max_lat},{max_lon});          way[\"waterway\"=\"riverbank\"]({min_lat},{min_lon},{max_lat},{max_lon}););         out geom;"
     );
     let body = format!("data={}", urlencode(&query));
     let text = overpass_post(&body, "水域")?;
     let v: Value = serde_json::from_str(&text)
         .map_err(|e| ErrorKind::fence(format!("水域 JSON 解析失败: {e}")))?;
-    let mut polys = Vec::new();
+    let mut raw: Vec<Vec<(f64, f64)>> = Vec::new();
     if let Some(els) = v.get("elements").and_then(|e| e.as_array()) {
         for el in els {
             let Some(geom) = el.get("geometry").and_then(|g| g.as_array()) else {
@@ -439,12 +453,138 @@ pub fn fetch_water(bbox: (f64, f64, f64, f64)) -> Result<Vec<Vec<(f64, f64)>>, E
                 .filter_map(|p| Some((p.get("lat")?.as_f64()?, p.get("lon")?.as_f64()?)))
                 .collect();
             if pts.len() >= 3 {
-                polys.push(pts);
+                raw.push(pts);
             }
         }
     }
+    let polys = sanitize_polygons(&raw, bbox);
     water_cache_put(bbox, &polys);
     Ok(polys)
+}
+
+/// 面状要素必须首尾闭合（OSM`out geom` 对闭合 way 会把首节点再列一次）。
+fn is_closed_ring(poly: &[(f64, f64)]) -> bool {
+    if poly.len() < 4 {
+        return false;
+    }
+    distance(poly[0], poly[poly.len() - 1]) <= 2.0
+}
+
+/// 用轴对齐半平面裁掉一侧（`axis` 0=纬度 / 1=经度，`keep_ge` 保留 ≥ 还是 ≤）。
+fn clip_half(pts: &[(f64, f64)], axis: usize, bound: f64, keep_ge: bool) -> Vec<(f64, f64)> {
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    let val = |p: (f64, f64)| if axis == 0 { p.0 } else { p.1 };
+    let inside = |p: (f64, f64)| {
+        let v = val(p);
+        if keep_ge { v >= bound } else { v <= bound }
+    };
+    let mut out = Vec::with_capacity(pts.len() + 2);
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let (ia, ib) = (inside(a), inside(b));
+        if ia {
+            out.push(a);
+        }
+        if ia != ib {
+            let (va, vb) = (val(a), val(b));
+            let t = if (vb - va).abs() > 1e-15 {
+                (bound - va) / (vb - va)
+            } else {
+                0.0
+            };
+            let mut q = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+            if axis == 0 {
+                q.0 = bound;
+            } else {
+                q.1 = bound;
+            }
+            out.push(q);
+        }
+    }
+    out
+}
+
+/// 障碍轮廓清洗：**只保留闭合面**，并裁到 `bbox` 内。
+///
+/// 查询接口（Overpass）返回的是完整 way：跨区的大河中心线、延伸到远处的大湖
+/// 都会被整条吐出来。线状 way 被当成多边形闭合成巨大多边形、或超大的面进入
+/// 避让，会把轨迹推到几十公里外绕行（地图上呈现横跨全区的大环）。这里统一
+/// 拦掉：不闭合的丢弃，超出的裁到 bbox。
+pub(crate) fn sanitize_polygons(
+    polys: &[Vec<(f64, f64)>],
+    bbox: (f64, f64, f64, f64),
+) -> Vec<Vec<(f64, f64)>> {
+    let (min_lat, min_lon, max_lat, max_lon) = bbox;
+    if !(min_lat < max_lat && min_lon < max_lon) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for poly in polys {
+        if !is_closed_ring(poly) {
+            continue;
+        }
+        // 快滤：包围盒不相交的不要
+        let plat_min = poly.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+        let plat_max = poly.iter().map(|p| p.0).fold(f64::MIN, f64::max);
+        let plon_min = poly.iter().map(|p| p.1).fold(f64::MAX, f64::min);
+        let plon_max = poly.iter().map(|p| p.1).fold(f64::MIN, f64::max);
+        if plat_max < min_lat || plat_min > max_lat || plon_max < min_lon || plon_min > max_lon
+        {
+            continue;
+        }
+        let fully_inside =
+            plat_min >= min_lat && plat_max <= max_lat && plon_min >= min_lon && plon_max <= max_lon;
+        let q = if fully_inside {
+            poly.clone()
+        } else {
+            let mut q = poly.clone();
+            for (axis, bound, ge) in [
+                (0usize, min_lat, true),
+                (0, max_lat, false),
+                (1, min_lon, true),
+                (1, max_lon, false),
+            ] {
+                q = clip_half(&q, axis, bound, ge);
+                if q.len() < 3 {
+                    break;
+                }
+            }
+            // 去掉裁剪可能产生的连续重复点
+            let mut dedup: Vec<(f64, f64)> = Vec::with_capacity(q.len());
+            for p in q {
+                if dedup.last().is_none_or(|last| distance(*last, p) > 1e-9) {
+                    dedup.push(p);
+                }
+            }
+            dedup
+        };
+        if q.len() >= 3 && poly_area_m2(&q) > 1.0 {
+            out.push(q);
+        }
+    }
+    out
+}
+
+/// 多边形面积（平方米，鞋带公式；经纬度按本地纬度换算成米）。
+///
+/// 用来拦掉退化成一条线的「伪面」：线状 way（河道中心线、被裁成细线的
+/// 湖岸断面）首尾闭合后面积接近 0，当成禁区只会制造无意义的绕行。
+fn poly_area_m2(poly: &[(f64, f64)]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let lat0 = poly.iter().map(|p| p.0).sum::<f64>() / poly.len() as f64;
+    let (ky, kx) = (111_320.0, 111_320.0 * lat0.to_radians().cos());
+    let mut s = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        s += (a.1 * kx) * (b.0 * ky) - (b.1 * kx) * (a.0 * ky);
+    }
+    (s * 0.5).abs()
 }
 
 /// 本地手绘禁区（Web 地图上圈出来的楼、施工区、封路）。
@@ -531,7 +671,8 @@ pub fn fetch_buildings(bbox: (f64, f64, f64, f64)) -> Result<Vec<Vec<(f64, f64)>
     let query = format!(
         "[out:json][timeout:30];(way[\"building\"]({min_lat},{min_lon},{max_lat},{max_lon}););out geom;"
     );
-    let polys = fetch_polys(&query, "建筑")?;
+    let raw = fetch_polys(&query, "建筑")?;
+    let polys = sanitize_polygons(&raw, bbox);
     poly_cache_put(bbox, "buildings", &polys);
     Ok(polys)
 }
@@ -603,7 +744,9 @@ fn poly_cache_get_in(
             out.push(pts);
         }
     }
-    Some(out)
+    // 旧缓存可能存着整条跨区河道的几何（`fetch_water` 修之前写下的）：
+    // 读出来照样走同一道清洗，不然旧缓存会让异常继续出现 30 天。
+    Some(sanitize_polygons(&out, bbox))
 }
 
 fn poly_cache_put(bbox: (f64, f64, f64, f64), kind: &str, polys: &[Vec<(f64, f64)>]) {
@@ -666,7 +809,10 @@ fn water_cache_get_in(
             out.push(pts);
         }
     }
-    Some(out)
+    // 旧水域缓存里可能存着整条跨区河道的中心线（被闭合成巨大多边形）：
+    // 读出来照样过同一道清洗，不然升级后旧缓存还会让「莫比乌斯环」继续
+    // 出现 30 天。
+    Some(sanitize_polygons(&out, bbox))
 }
 
 fn water_cache_put(bbox: (f64, f64, f64, f64), polys: &[Vec<(f64, f64)>]) {
@@ -1224,7 +1370,13 @@ mod tests {
     #[test]
     fn poly_and_water_cache_roundtrip_in_isolated_dir() {
         let t = TestDir::new("roadnet-poly");
-        let polys = vec![vec![(31.23, 121.47), (31.23, 121.48), (31.24, 121.48)]];
+        let polys = vec![vec![
+            (31.231, 101.474),
+            (31.231, 101.479),
+            (31.236, 101.479),
+            (31.236, 101.474),
+            (31.231, 101.474),
+        ]];
 
         poly_cache_put_in(t.home(), BBOX, "buildings", &polys);
         let got = poly_cache_get_in(t.home(), BBOX, "buildings").expect("建筑缓存应命中");
@@ -1272,6 +1424,92 @@ mod tests {
                 !injected.starts_with(crate::test_support::real_data_dir()),
                 "{label}: 不能落在真实 $HOME/.pace-forge 之下: {}",
                 injected.display()
+            );
+        }
+    }
+
+    /// 面状障碍清洗：不闭合的线（河道中心线）必须丢掉，退化成细线的「伪面」
+    /// 必须丢掉，框内的正常闭合面原样保留。
+    #[test]
+    fn unclosed_line_and_sliver_are_not_polygons() {
+        let line = vec![
+            (BBOX.0, BBOX.1),
+            (BBOX.0 + 0.002, BBOX.1 + 0.003),
+            (BBOX.2, BBOX.3),
+        ];
+        // 闭合但极度扁（≈0.2 m²）：河道线首尾一闭就是这种
+        let sliver = vec![
+            (31.2310, 101.4740),
+            (31.2350, 101.4740),
+            (31.2330, 101.4740_0001),
+            (31.2310, 101.4740),
+        ];
+        let inside = vec![
+            (31.2310, 101.4740),
+            (31.2310, 101.4790),
+            (31.2360, 101.4790),
+            (31.2360, 101.4740),
+            (31.2310, 101.4740),
+        ];
+        let out = sanitize_polygons(&[line, sliver, inside.clone()], BBOX);
+        assert_eq!(out.len(), 1, "只应留下闭合的正常面：{out:?}");
+        assert_eq!(out[0], inside, "框内闭合面不该被改动");
+    }
+
+    /// 跨出查询框的闭合水面必须裁到框内：Overpass `out geom` 会吐出整条 way，
+    /// 不裁的话 `detour_around` 会沿着几十公里外的河岸绕出「莫比乌斯环」。
+    #[test]
+    fn oversized_polygon_is_clipped_to_bbox() {
+        let huge = vec![
+            (BBOX.0 - 0.4, BBOX.1 - 0.4),
+            (BBOX.2 + 0.4, BBOX.1 - 0.4),
+            (BBOX.2 + 0.4, BBOX.3 + 0.4),
+            (BBOX.0 - 0.4, BBOX.3 + 0.4),
+            (BBOX.0 - 0.4, BBOX.1 - 0.4),
+        ];
+        let out = sanitize_polygons(&[huge], BBOX);
+        assert_eq!(out.len(), 1, "裁完仍应是一块面");
+        for &(la, ln) in &out[0] {
+            assert!(
+                la >= BBOX.0 - 1e-9
+                    && la <= BBOX.2 + 1e-9
+                    && ln >= BBOX.1 - 1e-9
+                    && ln <= BBOX.3 + 1e-9,
+                "裁剪结果越出查询框: {la},{ln}"
+            );
+        }
+        let (mut la0, mut la1, mut lo0, mut lo1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        for &(la, ln) in &out[0] {
+            la0 = la0.min(la);
+            la1 = la1.max(la);
+            lo0 = lo0.min(ln);
+            lo1 = lo1.max(ln);
+        }
+        let dlat = (la1 - la0) * 111_320.0;
+        let dlng = (lo1 - lo0) * 111_320.0 * la0.to_radians().cos();
+        let span = dlat.hypot(dlng);
+        assert!(span <= 2_200.0, "裁剪后跨度仍有 {span:.0}m，没裁干净");
+    }
+
+    /// 旧水域缓存里存着跨区河道（整条闭合巨面）时，读出路径必须同样清洗，
+    /// 不然升级后旧缓存会让异常再持续 30 天。
+    #[test]
+    fn old_water_cache_with_giant_polygon_is_cleaned_on_read() {
+        let t = TestDir::new("roadnet-giant-water");
+        let giant = vec![
+            (BBOX.0 - 0.5, BBOX.1 - 0.5),
+            (BBOX.2 + 0.5, BBOX.1 - 0.5),
+            (BBOX.2 + 0.5, BBOX.3 + 0.5),
+            (BBOX.0 - 0.5, BBOX.3 + 0.5),
+            (BBOX.0 - 0.5, BBOX.1 - 0.5),
+        ];
+        water_cache_put_in(t.home(), BBOX, &[giant]);
+        let got = water_cache_get_in(t.home(), BBOX).expect("旧缓存应命中");
+        assert_eq!(got.len(), 1);
+        for &(la, ln) in &got[0] {
+            assert!(
+                (BBOX.0..=BBOX.2).contains(&la) && (BBOX.1..=BBOX.3).contains(&ln),
+                "旧缓存读出来仍越出查询框: {la},{ln}"
             );
         }
     }

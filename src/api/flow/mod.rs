@@ -1591,7 +1591,8 @@ mod tests {
         let mut track: Vec<TrackPoint> = crate::track::sample_by_time(
             &xy,
             &times,
-            START_MS as u64,
+            // 与下方 SimParams.seed 同源：采样与仿真必须回放同一条曲线。
+            2026,
             &KinParams::default(),
             1.0,
             8.0,
@@ -2156,4 +2157,158 @@ mod tests {
             "逆序提示必须标出证据等级：{got:?}"
         );
     }
+
+    /// 校园围栏路线端到端门禁：多个 seed / 距离 / 时长（含指定操场回退支路）
+    /// 下，路线不得出现「点位被钉到几十米外拉直线」「上报点越出围栏」或
+    /// 「相邻上报点间距超上限」。
+    ///
+    /// 守的是 `pin_checkpoints_in_order` 的偶现问题：闭环收尾段比第一次经过
+    /// 更贴近靠前点位时（由 `add_wander` 的 seed 决定），旧实现把 #2 钉到
+    /// 收尾段，后面的点位全被拽到路线末端、横跨校园。
+    #[test]
+    fn campus_route_pipeline_has_no_pins_outside_or_jumps() {
+        let fx: serde_json::Value =
+            serde_json::from_str(include_str!("../../track/campus_fixture.json")).unwrap();
+        let nums = |k: &str| -> Vec<(f64, f64)> {
+            fx[k]
+                .as_array()
+                .unwrap_or_else(|| panic!("夹具缺 {k}"))
+                .iter()
+                .map(|v| {
+                    (
+                        v["lat"].as_f64().expect("lat"),
+                        v["lng"].as_f64().expect("lng"),
+                    )
+                })
+                .collect()
+        };
+        let fence = nums("fence");
+        let cps_xy = nums("checkpoints");
+        let pick = crate::api::fence::FencePick {
+            selected: crate::api::fence::SelectedFence {
+                polygons: vec![fence.clone()],
+                run_area_id: 1,
+                fence_id: Some(1),
+                name: "campus".into(),
+                index: 0,
+                pass_points: vec![],
+            },
+            fallback: false,
+            distance_m: 0.0,
+        };
+        let pt = crate::api::points::PointsContext {
+            points: vec![],
+            coords: cps_xy.clone(),
+            gcj_coords: cps_xy.clone(),
+        };
+        let pol = PolicyInfo {
+            pace_range: Some((3.0, 9.5)),
+            step_range: Some((60, 250)),
+            min_distance: 1000,
+            ..Default::default()
+        };
+        let cases = [
+            (1500.0, 560i64),
+            (2000.0, 720),
+            (2490.0, 900),
+            (3000.0, 1080),
+            (4000.0, 1500),
+        ];
+        for k in 0..24u64 {
+            let start_ms = 1_700_000_000_000i64 + (k as i64) * 997 + ((k % 7) as i64) * 12345;
+            for &(d, dur) in &cases {
+                for &stad in &[false, true] {
+                    let p = RunParams {
+                        center_lat: 23.4578,
+                        center_lng: 113.4994,
+                        distance_m: d,
+                        duration_sec: dur,
+                        sport_type: 1,
+                        run_mode: 1,
+                        sample_step_m: 5.0,
+                        sample_interval_sec: crate::track::SAMPLE_INTERVAL_SEC,
+                        prefer_roads: false,
+                        prefer_stadium: stad,
+                        ..Default::default()
+                    };
+                    assert!(p.validate().is_ok());
+                    let logs: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+                    let l2 = std::rc::Rc::clone(&logs);
+                    let mut log = move |s: &str| l2.borrow_mut().push(s.to_string());
+                    let st = match plan_stage(&p, &pt, Some(&pick), start_ms, &mut log) {
+                        Ok(s) => s,
+                        Err(e) => panic!("seed={start_ms} d={d} dur={dur} stad={stad} 规划失败: {e}"),
+                    };
+                    let ss = sample_stage(
+                        &p,
+                        &pol,
+                        &st.track,
+                        &st.cps,
+                        &st.blockers_used,
+                        start_ms,
+                        &mut log,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("seed={start_ms} d={d} dur={dur} stad={stad} 采样失败: {e}")
+                    });
+                    let borrowed = logs.borrow();
+                    let pin_warn: Vec<&String> = borrowed
+                        .iter()
+                        .filter(|l| l.contains("钉不进路线"))
+                        .collect();
+                    assert!(
+                        pin_warn.is_empty(),
+                        "seed={start_ms} d={d} dur={dur} stad={stad} mode={} 有点位被钉到远处: {:?}",
+                        st.track_mode,
+                        pin_warn
+                    );
+                    drop(borrowed);
+                    let pts = &ss.track_points;
+                    let outside = pts
+                        .iter()
+                        .filter(|q| !crate::track::fence_route::contains(&fence, q.lat, q.lon))
+                        .count();
+                    assert_eq!(
+                        outside, 0,
+                        "seed={start_ms} d={d} dur={dur} stad={stad} mode={} 有 {outside} 点越出围栏",
+                        st.track_mode
+                    );
+                    let max_gap = pts
+                        .windows(2)
+                        .map(|w| {
+                            crate::track::geo::distance((w[0].lat, w[0].lon), (w[1].lat, w[1].lon))
+                        })
+                        .fold(0.0f64, f64::max);
+                    assert!(
+                        max_gap <= 34.0,
+                        "seed={start_ms} d={d} dur={dur} stad={stad} mode={} 相邻点最大间距 {max_gap:.1}m",
+                        st.track_mode
+                    );
+                    // 点位按数组序精确命中（首次经过次序不能乱）。
+                    let mut from = 0usize;
+                    for (i, &m) in cps_xy.iter().enumerate() {
+                        let hit = pts
+                            .iter()
+                            .enumerate()
+                            .skip(from)
+                            // GPS 抖动后未钉住的命中点最多偏 ~1m（抖动上限 3m），
+                            // 这里按服务端的 10m 命中半径里更严的 5m 判。
+                            .find(|(_, q)| {
+                                crate::track::geo::distance((q.lat, q.lon), m) <= 5.0
+                            })
+                            .map(|(j, _)| j);
+                        let Some(bi) = hit else {
+                            panic!(
+                                "seed={start_ms} d={d} dur={dur} stad={stad} mode={} P{} 没有按序命中",
+                                st.track_mode,
+                                i + 1
+                            );
+                        };
+                        from = bi + 1;
+                    }
+                }
+            }
+        }
+    }
+
 }
