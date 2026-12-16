@@ -12,6 +12,21 @@
 
 ## [Unreleased]
 
+### 修复 App「每公里数据」配速列显示成 `482'00"` [修复]
+
+`laps_json[].avgPace` 在 v0.1.16 按参考实现注释改成了秒/公里（8'02" 的一圈
+发 482）。2026-12-16 实测提交后，App「每公里数据」配速列显示 `482'00"`、
+`614'50"`——客户端把该字段按**分/公里**取用，先 ×60 归一成秒/公里再格式化；
+482 被当成 482 分/公里，于是显示 482 分 0 秒。真机验收（Yaw-World-Android
+2026-11-30 实机：详情 `speed` 为分/公里浮点，×60 后再格式化；OBS
+`laps_json.avgPace` 同单位）也证实该字段是十进制分/公里。
+
+- 改回**十进制分/公里**（`r4(lap_t / 60 / km)`）：8'02" 发 8.0333，App
+  显示回 `8'02"`；v0.1.16 的「秒/公里」写法会让所有记录的配速列放大 60 倍。
+- 更新 `lap_pace_is_decimal_minutes_per_km` 与整圈断言；新增
+  `uploaded_laps_avg_pace_is_decimal_minutes_per_km`，直接解 OBS 明细的
+  gzip/base64 `laps_json` 校验真实上传路径。
+
 ### 海拔加入 seed 随机与抖动 [行为变化]
 
 - 新增 `replay::altitude_seeded_at(seed, t, total, span_m, alt_scale)`：时间轴

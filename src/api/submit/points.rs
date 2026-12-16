@@ -528,14 +528,17 @@ pub(super) fn id_base(seed: u64, span: i64) -> i64 {
 /// 从已组装好的点位数组切圈（每 1000m 一圈，末圈 `isFullLap=false`）。
 ///
 /// 结构对齐真机 OBS `laps_json`（14 个字段）：
-/// `avgPace` 用**秒/公里**、`avgStride` 用厘米、`elevationGain` 按圈内
-/// 正增量累计、`endAltRel` 相对首点海拔。
+/// `avgPace` 用**分/公里**（十进制浮点，5'50"/km = 5.8333）、`avgStride` 用厘米、
+/// `elevationGain` 按圈内正增量累计、`endAltRel` 相对首点海拔。
 ///
-/// `avgPace` 的单位曾是十进制分钟/公里（如 7.16 表示 7'10"），这是从参考实现
-/// 里读岔了——上游 `wire.rs` 写的是「按秒/公里写入，供客户端格式化为分:秒」。
-/// 实测证据（#76）：2km/14min 的记录提交成功后，App「每公里数据」的配速列
-/// 显示 `0'07"`、`0'06"`，正好是把 7.16 / 6.44 当秒渲染的结果；真实应显示
-/// 7'16" / 6'44"。所以这里按秒发，App 才会把 436 渲染成 7'16"。
+/// `avgPace` 的单位（2026-12-16 实测定死）：真机验收记录（Yaw-World-Android
+/// 2026-11-30 实机）里详情 `speed` 是「分/公里」浮点，客户端 **×60** 归一成
+/// 秒/公里再格式化成 `分'秒"`；OBS `laps_json` 的 `avgPace` 同单位。
+///
+/// v0.1.16 曾按参考实现注释把这里改成秒/公里（`436` 表示 7'16"）。实测提交后
+/// App「每公里数据」把 8'02" 的圈（482 秒）显示成 `482'00"`——客户端把 482 当
+/// 分/公里 ×60 = 482 分钟 0 秒。所以这里发十进制分钟/公里（`r4`），App 才会
+/// 把 8.0333 渲染回 `8'02"`。
 ///
 /// pace 原来发空数组。真机跑 2 公里必有 2 圈，空数组等于「这条轨迹没有
 /// 分段信息」，而服务端的分段审核、圈配速展示都读这一列。
@@ -596,7 +599,7 @@ pub fn build_laps_from_points(pts: &[Value], start_ms: i64, total_steps: i64) ->
         let idx = laps.len() as i64 + 1;
         laps.push(json!({
             "avgCadence": if lap_t > 0 { json!(r2(lap_steps as f64 / (lap_t as f64 / 60.0))) } else { Value::Null },
-            "avgPace": if lap_t > 0 && lap_d > 0.0 { json!(r2(lap_t as f64 / (lap_d / 1000.0))) } else { Value::Null },
+            "avgPace": if lap_t > 0 && lap_d > 0.0 { json!(r4(lap_t as f64 / 60.0 / (lap_d / 1000.0))) } else { Value::Null },
             "avgStride": if lap_steps > 0 { json!(r2(lap_d / lap_steps as f64 * 100.0)) } else { Value::Null },
             "cumulativeDuration": t_now,
             "distance": r4(lap_d),

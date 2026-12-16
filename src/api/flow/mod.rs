@@ -2311,4 +2311,52 @@ mod tests {
         }
     }
 
+    /// 真正进 OBS 的明细里 `laps_json[].avgPace` 必须是**十进制分/公里**
+    /// （客户端 ×60 成秒/公里再格式化成 `分'秒"`；2026-12-16 实测发秒/公里时
+    /// 8'02" 的一圈被显示成 `482'00"`）。直接解 gzip/base64 校验，确保真实
+    /// 上传路径没有在别处再动一次这个字段。
+    #[test]
+    fn uploaded_laps_avg_pace_is_decimal_minutes_per_km() {
+        let f = fixture();
+        let up = upload_params(&f);
+        let submission = submit::build(&up, &f.track, &f.fixed, &f.sim).expect("submit");
+        let five = submission.save_record["fivePointJson"]
+            .as_str()
+            .expect("fivePointJson")
+            .to_string();
+        let payload = detail_payload_rrid(
+            &f.sim,
+            &up.uid,
+            1_328_288_734,
+            START_MS,
+            &up.uuid,
+            &five,
+            &submission.points,
+        );
+        use base64::Engine;
+        use std::io::Read;
+        let gz = payload["laps_json"].as_str().expect("laps_json");
+        let raw = base64::engine::general_purpose::STANDARD.decode(gz).unwrap();
+        let mut d = flate2::read::GzDecoder::new(&raw[..]);
+        let mut out = String::new();
+        d.read_to_string(&mut out).unwrap();
+        let laps: Vec<Value> = serde_json::from_str(&out).expect("laps 数组");
+        assert!(!laps.is_empty(), "明细必须带圈数据");
+        for lap in &laps {
+            let dur = lap["duration"].as_f64().unwrap();
+            let dis = lap["distance"].as_f64().unwrap();
+            let pace = lap["avgPace"].as_f64().unwrap();
+            let expect = dur / 60.0 / (dis / 1000.0);
+            assert!(
+                (pace - expect).abs() < 0.01,
+                "圈 {dur}s/{dis}m 的 avgPace 应为十进制分/公里 {expect:.4}，实际 {pace}"
+            );
+        }
+        // 夹具首圈 1000m / 330s = 5'30"/km ⇒ 5.5（不是 330）。
+        let first = laps[0]["avgPace"].as_f64().unwrap();
+        assert!(
+            (first - 5.5).abs() < 1e-6,
+            "首圈 avgPace 应为 5.5（十进制分/公里），实际 {first}"
+        );
+    }
 }

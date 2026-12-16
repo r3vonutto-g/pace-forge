@@ -2132,20 +2132,21 @@ mod tests {
         assert_eq!(sum_steps, i64::from(p.total_steps), "圈步数和应等于总步数");
         assert_eq!(laps[0]["lapIndex"], 1);
         assert_eq!(laps[2]["lapIndex"], 3);
-        // #76：一圈 1000m 跑 350s，avgPace 必须是 350（秒/公里），App 才能
-        // 格式化成 5'50"。发成十进制分钟（5.83）时 App 会显示 0'05"。
+        // 一圈 1000m 跑 350s（5'50"/km）：avgPace 必须是十进制分/公里 5.8333。
+        // 客户端 ×60 得 350 秒再格式化成 5'50"；发成 350（秒/公里）时会被当
+        // 350 分/公里，App 显示 350'00"（2026-12-16 实测 482→482'00"）。
         let lap_pace = laps[0]["avgPace"].as_f64().unwrap();
         assert!(
-            (lap_pace - 350.0).abs() < 1.0,
-            "avgPace 应为秒/公里（≈350），实际 {lap_pace}"
+            (lap_pace - 350.0 / 60.0).abs() < 0.01,
+            "avgPace 应为十进制分/公里（≈5.8333），实际 {lap_pace}"
         );
     }
 
-    /// #76 的取证：`avgPace` 必须是秒/公里，不是十进制分钟。上面那条钉住的是
-    /// 整圈正好 1000m 的情形，这里用一个非整圈对照，防止有人把「小数分钟」
-    /// 又改回去时测试跟着一起漂。
+    /// `avgPace` 必须是十进制分/公里，不是秒/公里。上面那条钉住的是整圈正好
+    /// 1000m 的情形，这里用一个非整圈对照，防止有人把「秒/公里」又改回去时
+    /// 测试跟着一起漂（2026-12-16 实测：发 482 秒 App 显示 482'00"）。
     #[test]
-    fn lap_pace_is_seconds_per_km_not_minutes() {
+    fn lap_pace_is_decimal_minutes_per_km() {
         let pts = vec![
             json!({"totalDis": 0.0, "totalTime": 0.0, "bdA": 100.0}),
             json!({"totalDis": 1000.0, "totalTime": 436.0, "bdA": 101.0}),
@@ -2156,8 +2157,8 @@ mod tests {
         for lap in &laps {
             let pace = lap["avgPace"].as_f64().unwrap();
             assert!(
-                (pace - 436.0).abs() < 1.0,
-                "7'16\"/km 应发 436 秒，实际 {pace}（若是 7.27 则又退回了十进制分钟）"
+                (pace - 436.0 / 60.0).abs() < 0.01,
+                "7'16\"/km 应发 7.2667（十进制分/公里），实际 {pace}（若 ≈436 则是秒/公里，App 会显示 436'00\"）"
             );
         }
     }
