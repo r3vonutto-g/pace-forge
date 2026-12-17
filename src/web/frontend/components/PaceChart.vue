@@ -105,11 +105,14 @@ function toggle() {
 
 function buildOption(): EChartsOption {
   tokenVersion.value; // 建立依赖：主题变化时重算
-  const accent = token('--accent', '#4a9eff');
-  const bad = token('--bad', '#f85149');
-  const warn = token('--warn', '#d29922');
-  const lineSoft = token('--line-soft', '#21262d');
-  const dim = token('--dim', '#8b93a1');
+  const accent = token('--accent', '#6d7cff');
+  const bad = token('--bad', '#fb7185');
+  const warn = token('--warn', '#fbbf24');
+  const lineSoft = token('--line-soft', '#1a2540');
+  const dim = token('--dim', '#95a3c6');
+  // 区间底色走主题令牌：换肤时跟着强调色 / 警告色一起变，不再写死旧的蓝色。
+  const inBand = token('--accent-dim', 'rgba(109,124,255,.16)');
+  const slowBand = token('--warn-bg', 'rgba(251,191,36,.10)');
 
   const detail = mode.value === 'detail';
   const pts = points.value;
@@ -132,13 +135,10 @@ function buildOption(): EChartsOption {
   }
 
   const markAreaData: unknown[] = [
-    [{ yAxis: PACE_FLOOR, itemStyle: { color: 'rgba(74,158,255,.10)' } }, { yAxis: PACE_CEIL }],
+    [{ yAxis: PACE_FLOOR, itemStyle: { color: inBand } }, { yAxis: PACE_CEIL }],
   ];
   if (detail && stats.value.maxV > PACE_BODY_MAX) {
-    markAreaData.push([
-      { yAxis: PACE_BODY_MAX, itemStyle: { color: 'rgba(210,153,34,.09)' } },
-      { yAxis: yTop },
-    ]);
+    markAreaData.push([{ yAxis: PACE_BODY_MAX, itemStyle: { color: slowBand } }, { yAxis: yTop }]);
   }
 
   const series = segments.map((seg, index) => ({

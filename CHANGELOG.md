@@ -12,6 +12,24 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
+### 控制台界面翻新（Aurora 主题）[行为变化]
+
+- 配色改为深空底 + 极光渐变：深色主题以深空蓝黑为底、靛蓝到青色为主渐变（`--accent` → `--accent-2`），浅色主题以浅雾蓝为底、靛蓝到青绿为主渐变；新增背景极光底纹、卡片圆角与阴影令牌、自定义滚动条，Leaflet 缩放/版权/弹窗控件改用主题令牌。
+- 主界面：顶栏改为毛玻璃吸顶，状态条改为悬浮圆角卡片（渐变底、内嵌进度条与胶囊「更多状态」），主按钮与普通按钮统一渐变与悬停上浮，结果面板页签改为胶囊分段控件，「预演 / 历史记录」双视角各用一套强调色，统计格改为带边框的圆角小卡，记录行与账号行补充悬停/选中态。
+- 登录页：新增品牌标志、副标题与三个特性胶囊，卡片加入入场动效、顶部渐变条与右上光斑；顶栏品牌标志改为同一枚折线路径 SVG 图标。
+- 页面元信息：`<title>` 改为 `pace-forge · 跑步控制台`，补充 `description` 与深浅两套 `theme-color`；页脚链接改为 fork 的项目主页、版本发布与上游项目。
+- Android 外壳状态栏与导航栏底色跟随新主题：深色与 `--bg` 一致，浅色为浅雾蓝（见 `MainActivity.applyBars` 与 `themes.xml`）。
+- 图表与地图中的硬编码颜色改为读取主题令牌（配速曲线区间带、记录轨迹起终点标记），切换主题后同步变化。
+
+### 维护与文档
+
+- 移除未使用的 `sha1` 依赖，`Cargo.lock` 同步更新；`cargo check --release --all-targets` 零警告。
+- 预演结果 `note` 为空时不再渲染空占位 `<div>`。
+- README 按当前 fork 版本重写：补充主要特性、Windows 发布包用法、轨迹引擎说明、源码构建与前端构建步骤，保留许可与免责声明全文。
+- 版本号升至 `0.3.0`。
+
 ### 修复 App「每公里数据」配速列显示成 `482'00"` [修复]
 
 `laps_json[].avgPace` 在 v0.1.16 按参考实现注释改成了秒/公里（8'02" 的一圈
@@ -753,7 +771,8 @@
 - **[仅修复]** 路网规划漏打卡点却报成功
 - **[仅修复]** 口令模式下控制台打不通
 
-[Unreleased]: https://github.com/IRmsk/pace-forge/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/IRmsk/pace-forge/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/IRmsk/pace-forge/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/IRmsk/pace-forge/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/IRmsk/pace-forge/compare/v0.1.17...v0.2.0
 [0.1.17]: https://github.com/IRmsk/pace-forge/compare/v0.1.16...v0.1.17

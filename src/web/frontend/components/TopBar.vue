@@ -64,7 +64,19 @@ onBeforeUnmount(() => document.removeEventListener('pace:semester-settled', sett
 <template>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">pf</span>
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path
+            d="M4 17c4.5 0 4.5-10 9-10 3 0 3.5 5 7 5"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+          />
+          <circle cx="4" cy="17" r="2" fill="currentColor" />
+          <circle cx="20" cy="12" r="2" fill="currentColor" />
+        </svg>
+      </span>
       <div class="brand-text"><b>pace-forge</b><span>本地控制台</span></div>
     </div>
     <div class="top-actions">

@@ -3,9 +3,9 @@
     <!-- 控制台自己带品牌头，系统 ActionBar 只会多画一条 "pace-forge"。
          这里去掉标题栏，系统栏颜色由页面主题通过 pfShell.setTheme 同步。 -->
     <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">#F2F4F8</item>
-        <item name="android:statusBarColor">#F2F4F8</item>
-        <item name="android:navigationBarColor">#F2F4F8</item>
+        <item name="android:windowBackground">#F3F5FC</item>
+        <item name="android:statusBarColor">#F3F5FC</item>
+        <item name="android:navigationBarColor">#F3F5FC</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>

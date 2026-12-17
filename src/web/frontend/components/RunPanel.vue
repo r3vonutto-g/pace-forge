@@ -341,7 +341,7 @@ function buildPlanHtml(r: PlanResult): string {
     ${roadNote}
     ${issueHtml}
     ${logs.length ? `<details style="margin-top:8px"><summary style="cursor:pointer;color:var(--dim)">流程日志（${logs.length} 条）</summary><pre class="mono logpre" style="max-height:200px;overflow:auto;white-space:pre-wrap">${esc(logs.join('\n'))}</pre></details>` : ''}
-    <div class="note">${esc(r.note)}</div>`;
+    ${r.note ? `<div class="note">${esc(r.note)}</div>` : ''}`;
 }
 
 function buildSubmitHtml(r: RunResult): string {

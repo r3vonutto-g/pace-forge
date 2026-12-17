@@ -38,7 +38,28 @@ function retry(): void {
 
 <template>
   <ThemeToggle class="login-theme" />
+  <div class="login-brand">
+    <span class="brand-mark brand-mark-lg" aria-hidden="true">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d="M4 17c4.5 0 4.5-10 9-10 3 0 3.5 5 7 5"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.2"
+          stroke-linecap="round"
+        />
+        <circle cx="4" cy="17" r="2" fill="currentColor" />
+        <circle cx="20" cy="12" r="2" fill="currentColor" />
+      </svg>
+    </span>
+  </div>
   <h1>pace-forge</h1>
+  <p class="login-tag">跑步轨迹模拟与本地控制台</p>
+  <div class="login-chips" aria-hidden="true">
+    <span>真机回放引擎</span>
+    <span>本地自检</span>
+    <span>多账号管理</span>
+  </div>
   <form
     v-if="phase === 'unlock'"
     id="consoleUnlock"

@@ -36,7 +36,7 @@ toml = "1.1.4"
 
 [package]
 name = "pace-forge"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 # 依赖链把 icu_* 钉在 1.88（idna → url → ureq），低于这个版本直接编译不过。
 rust-version = "1.88"
@@ -87,10 +87,9 @@ ureq = { version = "2", default-features = false, features = ["json", "tls", "gz
 aes = "0.9"
 cbc = { version = "0.2", features = ["alloc", "block-padding"] }
 rsa = { version = "0.9", features = ["sha2"] }
-# md-5 / sha1 为协议强制（厂商报文签名/摘要口径），非安全用途；
-# 安全哈希走 sha2。审计时勿将这两个依赖误判为安全弱点。
+# md-5 为协议强制（厂商报文签名/摘要口径），非安全用途；
+# 安全哈希走 sha2。审计时勿将这个依赖误判为安全弱点。
 md-5 = "0.11"
-sha1 = "0.11"
 sha2 = "0.11"
 # 极验缺口识别（只编 PNG，避免拖入整套图片编解码）
 image = { version = "0.25", default-features = false, features = ["png"] }

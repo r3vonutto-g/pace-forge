@@ -1773,7 +1773,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "pace-forge"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1789,7 +1789,6 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
- "sha1",
  "sha2 0.11.1",
  "tao",
  "thiserror 2.0.21",
@@ -2410,17 +2409,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4eceb519ec34d8290aaf6e46f435102f2bfa63f22b05a144fb16ab266d3b198"
 dependencies = [
  "stable_deref_trait",
-]
-
-[[package]]
-name = "sha1"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.1",
- "digest 0.11.3",
 ]
 
 [[package]]

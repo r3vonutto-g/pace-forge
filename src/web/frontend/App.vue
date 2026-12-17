@@ -91,12 +91,18 @@ onBeforeUnmount(() => {
         </div>
       </main>
 
-      <!-- 作者主页与仓库入口：APK / 桌面窗口里交给系统浏览器打开，不覆盖控制台。 -->
+      <!-- 项目与上游入口：APK / 桌面窗口里交给系统浏览器打开，不覆盖控制台。 -->
       <footer class="app-links">
-        <a href="https://github.com/IRmsk" target="_blank" rel="noopener noreferrer">作者主页</a>
+        <a href="https://github.com/r3vonutto-g/pace-forge" target="_blank" rel="noopener noreferrer">
+          项目主页
+        </a>
+        <span class="sep">·</span>
+        <a href="https://github.com/r3vonutto-g/pace-forge/releases" target="_blank" rel="noopener noreferrer">
+          版本发布
+        </a>
         <span class="sep">·</span>
         <a href="https://github.com/IRmsk/pace-forge" target="_blank" rel="noopener noreferrer">
-          项目主页
+          上游项目
         </a>
       </footer>
     </div>

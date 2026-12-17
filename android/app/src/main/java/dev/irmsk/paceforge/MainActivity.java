@@ -120,8 +120,8 @@ public final class MainActivity extends Activity {
 
     /** 页面主题变化时同步系统栏底色与图标明暗（浅色主题用深色图标）。 */
     private void applyBars(boolean dark) {
-        getWindow().setStatusBarColor(Color.parseColor(dark ? "#0F1115" : "#F2F4F8"));
-        getWindow().setNavigationBarColor(Color.parseColor(dark ? "#0F1115" : "#F2F4F8"));
+        getWindow().setStatusBarColor(Color.parseColor(dark ? "#080B14" : "#F3F5FC"));
+        getWindow().setNavigationBarColor(Color.parseColor(dark ? "#080B14" : "#F3F5FC"));
         int flags = dark
                 ? 0
                 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;

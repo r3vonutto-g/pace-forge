@@ -1151,8 +1151,10 @@ function drawRecordTrack(pts: CoordPair[]) {
   layer.clearLayers();
   if (!Array.isArray(pts) || pts.length < 2) return;
   const line = L.polyline(pts, { color: tok('--ok'), weight: 4, opacity: 0.9 }).addTo(layer);
-  L.circleMarker(pts[0], { radius: 6, color: '#3fb950', fillOpacity: 1 }).addTo(layer);
-  L.circleMarker(pts[pts.length - 1], { radius: 6, color: '#f85149', fillOpacity: 1 }).addTo(layer);
+  L.circleMarker(pts[0], { radius: 6, color: tok('--ok'), fillOpacity: 1 }).addTo(layer);
+  L.circleMarker(pts[pts.length - 1], { radius: 6, color: tok('--bad'), fillOpacity: 1 }).addTo(
+    layer,
+  );
   map.fitBounds(line.getBounds(), { padding: [24, 24] });
   map.invalidateSize();
 }
